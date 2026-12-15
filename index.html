@@ -58,6 +58,14 @@ input[type=number]::-webkit-inner-spin-button{display:none}
 .field{width:100%;background:var(--card2);border:0;border-radius:12px;color:var(--text);font:inherit;font-size:20px;padding:12px}
 .hist .line{display:flex;gap:8px;font-size:15px;padding:3px 0;border-bottom:1px solid var(--line)}
 .hist .line span:first-child{flex:1;color:var(--mute)}
+.timer{text-align:center;padding:16px 14px}
+.timer .tlbl{font-size:14px;color:var(--mute)}
+.timer .tdisp{font-size:68px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.1;margin:4px 0 12px}
+.timer .tdisp.over{color:var(--acc)}
+.timer.ring{animation:ring .5s 6 alternate}
+@keyframes ring{to{background:#1f5c34}}
+.sn{width:28px;height:44px;min-height:44px;padding:0;background:transparent;font-weight:800;border-radius:8px}
+.sn.on{background:var(--acc);color:#06210f}
 </style>
 </head>
 <body>
@@ -321,11 +329,12 @@ function exView(id){
   }
   if(last) h+=`<div class="card small"><span class="muted">Last (${pretty(last.date)}):</span> ${lastSummary(id,last)}</div>`;
   if(ex.kind==='pullup'){ const mx=maxUnassisted(); h+=`<div class="muted small">${ex.note}${mx!=null?' · Best unassisted: <b>'+mx+'</b>':''}</div>`; }
+  if(ex.kind==='time') h+=timerCard(id);
   const unit = ex.kind==='time'? ex.unit : 'reps';
   const wstep = ex.load? ex.load.step : 0;
   draft.sets.forEach((s,i)=>{
     if(ex.kind==='pullup') h+=`<div class="set pu"><b>${i+1}</b>${stepper('v',i,s.v,1,'reps',i?'':'Unassisted')}${stepper('a',i,s.a,1,'reps',i?'':'Assisted / neg')}</div>`;
-    else h+=`<div class="set ${ex.load?'':'noload'}"><b>${i+1}</b>${stepper('v',i,s.v,ex.kind==='time'?(ex.unit==='s'?5:1):1,unit+(ex.side?' /side':''))}${ex.load?stepper('w',i,s.w,wstep,'kg'+(ex.load.perHand?'/hand':'')):''}</div>`;
+    else h+=`<div class="set ${ex.load?'':'noload'}">${ex.kind==='time'?`<button class="sn ${i===T.i?'on':''}" onclick="pickSet(${i})">${i+1}</button>`:`<b>${i+1}</b>`}${stepper('v',i,s.v,ex.kind==='time'?(ex.unit==='s'?5:1):1,unit+(ex.side?' /side':''))}${ex.load?stepper('w',i,s.w,wstep,'kg'+(ex.load.perHand?'/hand':'')):''}</div>`;
   });
   if(ex.maxSets>1) h+=`<div class="row">${draft.sets.length<ex.maxSets?`<button class="ghost sp" onclick="addSet()">+ ${/circuit/i.test(sec?sec.t:'')?'round':'set'}</button>`:''}${draft.sets.length>1?`<button class="ghost sp" onclick="delSet()">− remove</button>`:''}</div>`;
   if(ex.vid){
@@ -352,13 +361,72 @@ function readDraft(){
   document.querySelectorAll('input.a').forEach(el=>draft.sets[+el.dataset.i].a=parseFloat(el.value)||0);
 }
 function addSet(){readDraft(); draft.sets.push({...draft.sets[draft.sets.length-1]}); render();}
-function delSet(){readDraft(); draft.sets.pop(); render();}
-function saveEx(id){ readDraft(); const sets=draft.sets; draft=null; logEx(id, sets); }
+function delSet(){readDraft(); draft.sets.pop(); if(T&&T.i>=draft.sets.length){tReset(); T.i=draft.sets.length-1;} render();}
+function saveEx(id){ if(T&&T.id===id) tClear(); readDraft(); const sets=draft.sets; draft=null; logEx(id, sets); }
 function showVid(v,short){
   const b=$('#vbox'); if(b.innerHTML){b.innerHTML='';$('#vb').textContent='Play here';return;}
   b.innerHTML=`<div class="vid ${short?'short':'wide'}"><iframe src="https://www.youtube.com/embed/${v}?playsinline=1&rel=0" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div>`;
   $('#vb').textContent='Hide video';
 }
+
+/* ===== Timer (timed / cardio items) ===== */
+// Counts down from the set's planned time; past zero it alerts and keeps counting up (overtime).
+// Items with no planned time ("til the end") count up. "Stop" writes the elapsed time into the set.
+let T=null, tIv=null, actx=null, wlock=null;
+function timerCard(id){
+  if(!T||T.id!==id){ tClear(); T={id,i:0,acc:0,start:null,alerted:false}; }
+  const ex=EX[id], run=T.start!=null, el=tEl();
+  let btns;
+  if(run) btns=`<button class="big sp" onclick="tPause()">❚❚ Pause</button><button class="big primary sp" onclick="tStop()">■ Stop</button>`;
+  else if(el>0) btns=`<button class="big sp" onclick="tStart()">▶ Resume</button><button class="big primary sp" onclick="tStop()">■ Stop</button></div><div style="height:8px"></div><div class="row"><button class="ghost sp" onclick="tReset();render()">↺ Reset</button>`;
+  else btns=`<button class="big primary sp" onclick="tStart()">▶ Start</button>`;
+  return `<div class="card timer" id="tcard"><div class="tlbl">${draft.sets.length>1?(/circuit/i.test(tSec())?'Round ':'Set ')+(T.i+1)+' · ':''}${ex.lo==null?'Stopwatch':'Goal '+fmtT(tTarget())}</div>
+    <div class="tdisp" id="tdisp">${tText()}</div><div class="row">${btns}</div></div>`;
+}
+function tSec(){const s=PLAN[todaysWorkout()].sections.find(s=>s.ex.includes(T.id)); return s?s.t:'';}
+function tEl(){ return T? T.acc + (T.start!=null? Date.now()-T.start : 0) : 0; }
+function tTarget(){ // seconds, read live from the set's box so +/- changes the goal
+  const ex=EX[T.id]; if(ex.lo==null) return null;
+  const el=document.querySelector(`input.v[data-i="${T.i}"]`);
+  const v= el? parseFloat(el.value) : (draft&&draft.sets[T.i]? draft.sets[T.i].v : ex.lo);
+  return (v||0)*(ex.unit==='min'?60:1);
+}
+function fmtT(sec){ sec=Math.max(0,Math.floor(sec)); return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0'); }
+function tText(){
+  const el=tEl()/1000, tg=tTarget();
+  if(tg==null) return fmtT(el);
+  return el<tg? fmtT(Math.ceil(tg-el)) : '+'+fmtT(el-tg);
+}
+function tTick(){
+  const d=document.getElementById('tdisp'); if(!T) return;
+  const tg=tTarget(), over= tg!=null && tEl()/1000>=tg;
+  if(over && !T.alerted){ T.alerted=true; tAlert(); }
+  if(d){ d.textContent=tText(); d.classList.toggle('over', over); }
+}
+function tStart(){
+  try{ actx=actx||new (window.AudioContext||window.webkitAudioContext)(); actx.resume(); }catch(e){}
+  try{ if(navigator.wakeLock) navigator.wakeLock.request('screen').then(l=>wlock=l,()=>{}); }catch(e){}
+  readDraft(); T.start=Date.now(); clearInterval(tIv); tIv=setInterval(tTick,250); render();
+}
+function tPause(){ if(T.start!=null){ T.acc+=Date.now()-T.start; T.start=null; } clearInterval(tIv); tIv=null; tRelease(); readDraft(); render(); }
+function tReset(){ clearInterval(tIv); tIv=null; tRelease(); if(T){T.acc=0;T.start=null;T.alerted=false;} }
+function tClear(){ tReset(); T=null; }
+function tRelease(){ try{ wlock&&wlock.release(); }catch(e){} wlock=null; }
+function tStop(){ // record elapsed time into the current set, then move to the next set
+  const ex=EX[T.id], sec=tEl()/1000; readDraft();
+  draft.sets[T.i].v = ex.unit==='min'? Math.round(sec/60) : Math.round(sec);
+  const i=T.i; tReset(); if(i<draft.sets.length-1) T.i=i+1;
+  toast((draft.sets.length>1?'Set '+(i+1)+': ':'')+draft.sets[i].v+' '+ex.unit);
+  render();
+}
+function pickSet(i){ if(T.start!=null) return; readDraft(); tReset(); T.i=i; render(); }
+function tAlert(){
+  try{ navigator.vibrate&&navigator.vibrate([400,150,400,150,400]); }catch(e){}
+  try{ if(actx){ const t0=actx.currentTime; [0,.35,.7].forEach(o=>{ const g=actx.createGain(), osc=actx.createOscillator(); osc.frequency.value=880; osc.connect(g); g.connect(actx.destination);
+    g.gain.setValueAtTime(.0001,t0+o); g.gain.exponentialRampToValueAtTime(.6,t0+o+.02); g.gain.exponentialRampToValueAtTime(.0001,t0+o+.28); osc.start(t0+o); osc.stop(t0+o+.3); }); } }catch(e){}
+  const c=document.getElementById('tcard'); if(c){ c.classList.remove('ring'); void c.offsetWidth; c.classList.add('ring'); }
+}
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && T && T.start!=null){ tTick(); try{ if(navigator.wakeLock&&!wlock) navigator.wakeLock.request('screen').then(l=>wlock=l,()=>{}); }catch(e){} } else if(document.hidden) wlock=null; });
 
 function histView(){
   let h=`<div class="top"><button class="back" onclick="go('home')">‹</button></div><h1>History</h1>`;
